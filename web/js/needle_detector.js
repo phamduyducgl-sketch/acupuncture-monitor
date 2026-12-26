@@ -42,6 +42,7 @@ class NeedleDetector {
    * @param   {boolean}              opts.learn  - ghi nhớ mẫu đốc kim từ kết quả của khung này (nếu tìm thấy)
    * @returns {{found, top, bottom, incline, lengthPx, tip, tipOk}}
    *   tip = điểm cuối nhìn thấy của cây kim; tipOk = đoạn cuối đúng là thân kim mảnh (đáng tin)
+   *   tipEdge = điểm cuối nằm sát chỗ nền đổi màu hẳn (xem _tipAtEdge) → có thể chưa phải mũi kim thật
    */
   detect(canvas, { hint = null, hintDir = null, hintLen = 0, skin = null, region = null, scale = 1, learn = false } = {}) {
     const result = { found: false, top: null, bottom: null, incline: 90, lengthPx: 0, tip: null, tipOk: false };
@@ -187,6 +188,7 @@ class NeedleDetector {
       result.incline  = Math.atan2(Math.abs(best.dir[1]), Math.abs(best.dir[0])) * 180 / Math.PI;
       result.tip      = best.end;
       result.tipOk    = best.ok;
+      result.tipEdge  = this._tipAtEdge(src, best.end, best.dir);
       result.quality  = { cover: best.cover, rms: best.rms, handleW: best.handleW, endW: best.endW };
       if (learn) result.learned = this._learn(src, best.top, best.dir, best.handleW, scale);
 
@@ -570,10 +572,35 @@ class NeedleDetector {
     const bottom = end || handleEnd;
     return {
       found: true, color: true, top, dir: [ux, uy], bottom, tip: end, tipOk,
+      tipEdge: !!end && this._tipAtEdge(src, end, [ux, uy]),
       lengthPx: Math.hypot(bottom[0] - top[0], bottom[1] - top[1]),
       incline: Math.atan2(Math.abs(uy), Math.abs(ux)) * 180 / Math.PI,
       quality: q,
     };
+  }
+
+  /**
+   * Nền hai bên trục kim ngay TRÊN và ngay DƯỚI điểm cuối có khác hẳn nhau không?
+   * Mũi kim chạm da thì trên và dưới đều là da. Nếu điểm cuối rơi đúng ranh giới hai nền (ví dụ thanh đen
+   * phía sau mô hình → da hồng) thì nhiều khả năng thân kim còn đi tiếp nhưng chìm vào màu nền mới.
+   */
+  _tipAtEdge(src, end, dir) {
+    const d = src.data, W = src.cols, H = src.rows, u = H / 640;
+    const nx = dir[1], ny = -dir[0];
+    const mean = (t0, t1) => {
+      const c = [0, 0, 0]; let n = 0;
+      for (let t = t0 * u; t <= t1 * u; t++) for (const side of [-1, 1]) for (let o = 8 * u; o <= 16 * u; o++) {
+        const x = Math.round(end[0] + dir[0] * t + nx * side * o), y = Math.round(end[1] + dir[1] * t + ny * side * o);
+        if (x < 0 || y < 0 || x >= W || y >= H) continue;
+        const j = (y * W + x) * 4;
+        c[0] += d[j]; c[1] += d[j + 1]; c[2] += d[j + 2]; n++;
+      }
+      return n ? c.map(v => v / n) : null;
+    };
+    // Sát mép dưới khung nhìn: kim bị khung zoom cắt ngang, chưa phải mũi kim.
+    if (end[1] > H - 1 - Math.max(4, 6 * u)) return true;
+    const a = mean(-24, -8), b = mean(8, 24);
+    return !!a && !!b && Math.max(...a.map((v, i) => Math.abs(v - b[i]))) > 45;
   }
 
   dispose() {

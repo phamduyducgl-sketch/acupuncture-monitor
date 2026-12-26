@@ -105,7 +105,7 @@ const geo = {
   region: store.get('region', null),              // vùng tìm kim {x0, y0, x1, y1} (tỉ lệ 0–1)
 };
 let roi = { x: 0, y: 0, w: 1, h: 1 };
-const track  = { top: null, bottom: null, dir: null, deg: 90, misses: 0, tip: null, tipAge: 99, pend: null };
+const track  = { top: null, bottom: null, dir: null, deg: 90, misses: 0, tip: null, tipAge: 99, tipEdge: false, pend: null };
 const TIP_HOLD = 3;       // số khung còn tin điểm cuối kim sau lần dò được gần nhất
 const tipValid = () => !!track.tip && track.tipAge <= TIP_HOLD;
 const live   = { ema: null, shown: null, vel: 0, lastT: 0 };
@@ -189,6 +189,8 @@ function computePose() {
   // Còn tay trong khung: điểm cuối nhìn thấy thường là mép ngón tay che thân kim chứ không phải điểm đâm
   // vào da → không dùng cách 'visible'.
   if (!pv || motion.hand) return pt;
+  // Điểm cuối nằm ở mép nền: thân kim có thể còn đi tiếp nhưng chìm vào màu da → độ sâu sẽ lớn giả.
+  if (track.tipEdge && pt) return pt;
   pv.mode = 'visible'; pv.topRaw = pt ? pt.raw : null;
   // Dò thân kim chỉ có thể sai theo hướng dừng SỚM (bị che) → phần nhìn thấy ngắn giả → độ sâu lớn giả.
   // Vì vậy 'visible' nhỏ hơn thì tin; lớn hơn 'top' quá MODE_GAP thì tin 'top'.
@@ -790,6 +792,7 @@ function trackUpdate(raw, onRaw) {
       const tip = canvasToSrc(raw.tip[0], raw.tip[1]);
       track.tip = cont && tipValid() ? mix(track.tip, tip) : tip;
       track.tipAge = 0;
+      track.tipEdge = !!raw.tipEdge;             // điểm cuối nằm sát ranh giới hai nền → chưa chắc là mũi kim
     } else {
       track.tipAge++;
     }
@@ -1395,6 +1398,7 @@ canvas.addEventListener('click', e => {
   if (tapMode === 'skin') {
     geo.skin = { fx: x / vw, fy: y / vh };
     store.set('skin', geo.skin);
+    skinTapAt = performance.now();
     setTapMode(null);
     // Điểm châm mới ở khoảng cách khác → tỉ lệ cũ không còn đúng, buộc hiệu chuẩn lại.
     if (geo.dist) notify('Đã đổi điểm châm — hãy HIỆU CHUẨN lại (mũi kim chạm da tại chấm xanh).');
@@ -1408,12 +1412,23 @@ canvas.addEventListener('click', e => {
 });
 
 // ── Hiệu chuẩn tỉ lệ & góc nghiêng ────────────────────────────────────────────
+// Điểm châm chạm bằng tay được ưu tiên trong 2 phút (tính lại từ mỗi lần hiệu chuẩn dùng nó). Quá hạn thì không
+// dùng nữa vì điện thoại có thể đã dời chỗ.
+const SKIN_TAP_MS = 120000;
+let skinTapAt = -Infinity;
 $('btn-calib').addEventListener('click', () => {
   if (!track.top || track.misses > HOLD_FRAMES) { notify('Chưa nhận diện được kim.'); return; }
-  // Thấy được mũi kim → lấy luôn mũi kim làm điểm châm (chính xác hơn chạm tay); không thì dùng chấm xanh đã đặt.
-  const auto = tipValid();
-  const s = auto ? track.tip.slice() : skinSrc();
-  if (!s) { notify('Chưa thấy mũi kim — hãy bấm MẶT DA và chạm vào điểm mũi kim chạm da trước.'); return; }
+  // Mũi kim app nhìn thấy chính xác hơn chạm tay, nhưng thân kim có thể chìm vào màu da khiến app dừng sớm ở
+  // mép nền phía sau. Vì vậy chỉ dùng mũi kim tự thấy khi nó không nằm ở mép nền và không trái với điểm vừa chạm.
+  const tap  = performance.now() - skinTapAt < SKIN_TAP_MS ? skinSrc() : null;
+  const seen = tipValid() && !track.tipEdge ? track.tip.slice() : null;
+  const auto = !!seen && (!tap || Math.hypot(seen[0] - tap[0], seen[1] - tap[1]) < 0.05 * video.videoHeight);
+  const s = auto ? seen : tap;
+  if (!s) {
+    notify('App chưa thấy rõ mũi kim.\nNếu mũi kim nằm ngoài hình: kéo thanh zoom nhỏ lại.\nSau đó bấm MẶT DA, chạm vào đúng điểm mũi kim chạm da, rồi bấm lại HIỆU CHUẨN.');
+    return;
+  }
+  if (!auto) skinTapAt = performance.now();
   if (Math.hypot(track.top[0] - s[0], track.top[1] - s[1]) < 20) {
     notify('Đỉnh kim quá gần điểm mặt da — kiểm tra lại vị trí.'); return;
   }
@@ -1428,7 +1443,7 @@ $('btn-calib').addEventListener('click', () => {
   // Căn lại khung một lần theo tỉ lệ mới để thấy trọn kim cả khi nhấc lên.
   if (view.auto) frameOn(track.top, video.videoWidth, video.videoHeight);
   notify(`Đã hiệu chuẩn với kim ${needleLenCm} cm: camera cách điểm châm ${c.dist.toFixed(1)} cm (đo thước để đối chiếu).` +
-         (auto ? '' : '\nKhông thấy rõ mũi kim nên dùng chấm xanh đã đặt.') +
+         (auto ? '' : '\nĐã dùng điểm châm bạn vừa chạm.') +
          (c.angle < 83 ? `\n⚠ Kim đang nghiêng ${Math.round(90 - c.angle)}° — giữ kim thẳng đứng rồi hiệu chuẩn lại.` : ''));
 });
 
@@ -1438,6 +1453,10 @@ $('btn-len').addEventListener('click', () => {
   if (!s || !geo.dist) { notify('Hãy HIỆU CHUẨN một lần với kim đã biết chiều dài trước.'); return; }
   if (!track.top || track.misses > HOLD_FRAMES || !tipValid()) {
     notify('Chưa thấy trọn cây kim (cần thấy vòng xanh ngọc ở mũi kim). Đặt mũi kim chạm mặt da, buông tay khỏi thân kim.');
+    return;
+  }
+  if (track.tipEdge) {
+    notify('App chưa thấy rõ mũi kim (lẫn màu nền hoặc nằm ngoài hình) nên đo sẽ bị ngắn.\nHãy đặt kim ở chỗ thấy rõ cả thân kim, hoặc nhập chiều dài bằng tay.');
     return;
   }
   const p = Geo.poseVisible(cam(), s, geo.dist, track.top, track.tip, 0);
