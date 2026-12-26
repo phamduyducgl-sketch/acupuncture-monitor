@@ -50,6 +50,10 @@ const CONFIRM_N   = 4;     // vị trí kim nhảy xa phải lặp lại bấy n
 const PROC_SCALES = [1, 0.8, 0.65, 0.5];
 const SLOW_FPS    = 18;    // app xử lý dưới mức này → thử thu nhỏ ảnh xử lý
 const MIN_NEEDLE_PX = 110; // nhưng cây kim trên ảnh xử lý không được ngắn hơn ngần này pixel (giữ độ chính xác độ sâu)
+// Tiết kiệm pin (xem pickPower).
+const ECO_AFTER_MS   = 10000;    // không kim, không chuyển động lâu hơn thế → giảm nhịp xử lý
+const ECO_STEP_MS    = 200;      // nhịp xử lý khi tiết kiệm (≈ 5 lần/giây)
+const SLEEP_AFTER_MS = 120000;   // không có hoạt động lâu hơn thế → tắt camera và đèn
 // Mức tương thích theo nhịp app xử lý thật (khung/giây). vmax ≈ 0,27·fps: tốc độ lớn nhất đo được cho cú châm sâu 1 cm.
 const PERF_TIERS = [
   { min: 40, name: 'Rất tốt',  cls: 'ok' },
@@ -72,6 +76,7 @@ const ctx    = canvas.getContext('2d');
 let opencvReady = false;
 let streaming   = false;
 let loopHandle  = null;
+let frameCb     = 0;    // đăng ký chờ khung hình mới (requestVideoFrameCallback)
 let lastFrameT  = 0;
 let lastVideoT  = -1;   // thời điểm (giây) của khung hình camera đã xử lý gần nhất
 let srcW        = 0;
@@ -232,7 +237,7 @@ function setTapMode(mode) {
 async function openStream(deviceId) {
   const fast = camMode === 'fast';
   const base = fast ? { width: { ideal: 1280 }, height: { ideal: 720 } }
-                    : { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } };
+                    : { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };   // app xử lý tối đa ~30 khung/s: xin 60 chỉ tốn pin
   if (deviceId) base.deviceId = { exact: deviceId };
   else          base.facingMode = { ideal: 'environment' };
   if (fast) {
@@ -278,7 +283,14 @@ async function attachStream(stream) {
   srcW = 0;   // buộc cập nhật thông tin khi có khung hình đầu tiên
 }
 
+let starting = false;        // đang mở camera (tránh mở hai lần cùng lúc)
+let resumeOnShow = false;    // camera bị tắt vì rời Safari → tự mở lại khi quay về
 async function startCamera(deviceId = null) {
+  if (starting || streaming) return;
+  starting = true;
+  try { await openCamera(deviceId); } finally { starting = false; }
+}
+async function openCamera(deviceId) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     notify('Trình duyệt không hỗ trợ camera. Trên iOS hãy dùng Safari qua HTTPS.');
     return;
@@ -296,20 +308,30 @@ async function startCamera(deviceId = null) {
         catch (_) { stream = await openStream(null); }
       }
     }
+    if (document.hidden) {     // đã rời Safari trong lúc chờ mở camera
+      stream.getTracks().forEach(t => t.stop());
+      resumeOnShow = true;
+      return;
+    }
     await attachStream(stream);
     streaming = true;
+    power.lastActive = power.lastFound = performance.now(); power.mode = 'full';
+    syncKeepAudio();
     $('cam-placeholder').style.display = 'none';
     btnCam.classList.add('on');
     if (view.auto) setAuto(true);
     if (!loopHandle) loopHandle = setTimeout(frameStep, 35);
+    if (document.hidden) leavePage();
   } catch (err) {
     notify('Không thể mở camera: ' + err.message + '\nTrên iOS: dùng Safari và mở qua HTTPS.');
   }
 }
 
-function stopCamera() {
+function stopCamera(message = PLACEHOLDER) {
   streaming = false;
-  if (loopHandle) { clearTimeout(loopHandle); loopHandle = null; }
+  cancelNext();
+  syncKeepAudio();
+  $('cam-placeholder').innerHTML = message;
   const stream = video.srcObject;
   if (stream) stream.getTracks().forEach(t => t.stop());
   video.srcObject = null;
@@ -334,6 +356,57 @@ function stopCamera() {
 }
 
 btnCam.addEventListener('click', () => { if (streaming) stopCamera(); else startCamera(); });
+
+// ── Tiết kiệm pin ─────────────────────────────────────────────────────────────
+/**
+ * Nhịp xử lý theo tình huống:
+ *  'full'   — đủ nhịp: có kim, có chuyển động/tay trong khung, đang châm, hoặc đang xem bảng chẩn đoán.
+ *  'eco'    — ≈ 5 lần/giây: không kim và không chuyển động quá ECO_AFTER_MS, hoặc đang mở ⚙
+ *             (không dừng hẳn vì nút ĐO chiều dài kim trong ⚙ cần vị trí kim hiện tại).
+ *  'paused' — không xử lý hình: bảng Hướng dẫn / Kết quả đang che màn hình.
+ * Không có chuyển động, không chạm màn hình quá SLEEP_AFTER_MS → tắt hẳn camera và đèn.
+ */
+const PLACEHOLDER = $('cam-placeholder').innerHTML;
+const power = { mode: 'full', lastActive: 0, lastFound: 0 };
+const isOpen = id => $(id).style.display === 'flex';
+function pickPower(now) {
+  if (isOpen('help-modal') || isOpen('result-modal')) return 'paused';
+  if (att.phase === 'armed' || att.phase === 'moving') return 'full';
+  if (isOpen('tech-modal') || isOpen('diag-modal')) return 'full';
+  if (isOpen('settings-modal')) return 'eco';
+  return now - Math.max(power.lastActive, power.lastFound) > ECO_AFTER_MS ? 'eco' : 'full';
+}
+function sleepCamera() {
+  stopCamera('🔋<br>Camera đã tạm nghỉ để tiết kiệm pin<br>Chạm để tiếp tục');
+}
+function leavePage() {
+  if (!streaming) return;
+  resumeOnShow = true;
+  stopCamera();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { leavePage(); return; }
+  if (!resumeOnShow) return;
+  resumeOnShow = false;
+  startCamera();
+});
+for (const ev of ['pointerdown', 'pointermove', 'keydown']) {
+  document.addEventListener(ev, () => { power.lastActive = performance.now(); }, { passive: true });
+}
+
+/** Hẹn lần xử lý kế tiếp sau `ms`. */
+function stepAfter(ms) { loopHandle = setTimeout(frameStep, ms); }
+/** Chờ camera báo có khung hình mới thay vì hỏi liên tục; hẹn giờ dự phòng phòng khi camera đứng hình. */
+let cbMiss = 0;   // số lần có khung mới mà trình duyệt không báo → quay về cách hỏi định kỳ
+function stepOnNewFrame() {
+  if (!video.requestVideoFrameCallback || cbMiss >= 3) { stepAfter(6); return; }
+  frameCb = video.requestVideoFrameCallback(() => { frameCb = 0; cbMiss = 0; frameStep(); });
+  loopHandle = setTimeout(() => { if (video.currentTime !== lastVideoT) cbMiss++; frameStep(); }, 100);
+}
+function cancelNext() {
+  if (loopHandle) { clearTimeout(loopHandle); loopHandle = null; }
+  if (frameCb) { video.cancelVideoFrameCallback(frameCb); frameCb = 0; }
+}
 
 // ── Đèn flash ─────────────────────────────────────────────────────────────────
 // Đủ sáng giúp nhận diện kim, và khi thiếu sáng iPhone kéo dài thời gian chụp mỗi hình nên gửi ít hình hơn.
@@ -416,7 +489,9 @@ async function recoverCamera() {
   try {
     const old = video.srcObject;
     if (old) old.getTracks().forEach(t => t.stop());
-    await attachStream(await openStream(camSelect.value || null));
+    const stream = await openStream(camSelect.value || null);
+    if (!streaming) { stream.getTracks().forEach(t => t.stop()); return; }   // camera đã bị tắt trong lúc chờ
+    await attachStream(stream);
   } catch (e) {
     console.error('recoverCamera error:', e);
   } finally {
@@ -601,6 +676,9 @@ function showCamInfo() {
   rows.push(['Bàn tay', motion.hand ? 'có' : 'không']);
   rows.push(['Hình học', `nghiêng ${geo.tiltDeg.toFixed(0)}° · lệch ngang ${geo.rollDeg.toFixed(0)}° · góc nhìn ${geo.fovDeg}° · ` +
                          `kim ${needleLenCm} cm · camera→điểm châm ${geo.dist ? geo.dist.toFixed(1) + ' cm' : 'chưa hiệu chuẩn'}`]);
+  rows.push(['Chế độ pin', power.mode === 'full' ? 'đủ nhịp' : 'tiết kiệm']);
+  const quiet = streaming ? Math.round((performance.now() - power.lastActive) / 1000) : 0;
+  rows.push(['Cảnh đứng yên', `${quiet} giây`]);
   rows.push(['Lấy nét', focusInfo || '—']);
   rows.push(['Đèn flash', torchInfo || '—']);
   const esc = t => String(t).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
@@ -654,7 +732,7 @@ function countProcessed(now) {
     proc.fps = Math.round(proc.n * 1000 / (now - proc.t0));
     proc.n = 0; proc.t0 = now;
     perfTick(now);
-    showCamInfo();
+    if (isOpen('tech-modal')) showCamInfo();
     if (diagModal.style.display === 'flex') showDiag();
   }
 }
@@ -673,7 +751,8 @@ function layoutView(vw, vh) {
   const s    = Math.min(1, long / Math.max(vw, vh));
   const cw   = Math.round(vw * s), ch = Math.round(vh * s);
   if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
-  zoomLbl.textContent = z.toFixed(1) + '×';
+  const zt = z.toFixed(1) + '×';
+  if (zoomLbl.textContent !== zt) zoomLbl.textContent = zt;
   if (view.mode === 'track' && document.activeElement !== zoomEl) zoomEl.value = view.zoom;
 }
 
@@ -737,8 +816,23 @@ function trackUpdate(raw, onRaw) {
 
 function frameStep() {
   if (!streaming) return;
-  let delay = 35;
+  cancelNext();
+  let delay = 35, waitNew = false;
   try {
+    const t = performance.now();
+    if (t - power.lastActive > SLEEP_AFTER_MS && att.phase !== 'moving') { sleepCamera(); return; }
+    const mode = pickPower(t);
+    if (mode === 'paused') {
+      // Bỏ dở lần đo đang chờ: phần chuyển động trong lúc dừng không được ghi lại.
+      if (power.mode !== 'paused' && att.phase !== 'done') resetAttempt();
+      power.mode = mode;
+      proc.end = 0; lastFrameT = 0; vwatch.since = t;
+      delay = ECO_STEP_MS;
+      return;
+    }
+    const steady = mode === 'full' && power.mode === 'full';   // khoảng cách khung chỉ phản ánh sức máy khi chạy đủ nhịp
+    if (mode === 'eco') delay = ECO_STEP_MS;
+    power.mode = mode;
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!opencvReady || video.readyState < 2 || !vw || !vh) {
       delay = 100;
@@ -747,12 +841,12 @@ function frameStep() {
       watchVideo(now);
       // Chưa có khung hình mới từ camera (xử lý nhanh hơn camera) → chờ, không xử lý lại khung cũ:
       // khung trùng tạo các bước "đứng yên" giả trong lịch sử chuyển động, làm sai tốc độ.
-      if (video.currentTime === lastVideoT && video.currentTime > 0) { delay = 6; return; }
+      if (video.currentTime === lastVideoT && video.currentTime > 0) { waitNew = true; return; }
       lastVideoT = video.currentTime;
-      if (proc.end) proc.wait += 0.1 * (now - proc.end - proc.wait);   // thời gian chờ có khung mới từ camera
+      if (proc.end && steady) proc.wait += 0.1 * (now - proc.end - proc.wait);   // thời gian chờ có khung mới từ camera
       countProcessed(now);
       const dt  = (now - lastFrameT) / 1000;
-      if (lastFrameT) perfFrame(now - lastFrameT, now);
+      if (lastFrameT && steady) perfFrame(now - lastFrameT, now);
       lastFrameT = now;
       if (vw !== srcW) onSourceSize(vw, vh);
       layoutView(vw, vh);
@@ -761,6 +855,7 @@ function frameStep() {
       const frame = grabFrame();
       const t1 = performance.now();
       motionStep(now, frame);
+      if (motion.hand || motion.lastMove === now || drag) power.lastActive = now;
 
       const sk = skinSrc();
       const cs = canvas.width / roi.w;
@@ -779,6 +874,7 @@ function frameStep() {
       drawRegion();
       drawSkin();
       poseNow = r.found ? computePose() : null;
+      if (r.found) power.lastFound = now;
       if (r.found) {
         drawNeedle();
         updateLive(now, dt);
@@ -790,13 +886,17 @@ function frameStep() {
       }
       attemptStep(now, r.found && r.fresh);
       updateView(r, vw, vh);
+      if (mode === 'eco' && pickPower(now) === 'full') delay = 35;   // vừa thấy tay/kim → chạy đủ nhịp ngay
       proc.end = performance.now();
       timeStages(t1 - t0, t3 - t2, proc.end - t0 - (t1 - t0) - (t3 - t2));
     }
   } catch (e) {
     console.error('frameStep error:', e);
   } finally {
-    if (streaming) loopHandle = setTimeout(frameStep, delay === 35 ? Math.max(4, 33 - (performance.now() - lastFrameT)) : delay);
+    if (streaming) {
+      if (waitNew) stepOnNewFrame();
+      else stepAfter(delay === 35 ? Math.max(4, 33 - (performance.now() - lastFrameT)) : delay);
+    }
   }
 }
 
@@ -1077,7 +1177,7 @@ for (const a of Object.values(sfx)) { a.preload = 'auto'; a.setAttribute('playsi
  * iOS chỉ cho phát âm thanh sau một thao tác chạm, và Web Audio bị tắt tiếng khi gạt nút im lặng.
  * Gọi hàm này trong mọi thao tác chạm cho tới khi mở khoá xong:
  *  - đặt phiên âm thanh kiểu "playback" (iOS 16.4+) để không bị nút im lặng tắt tiếng;
- *  - phát một tệp im lặng lặp liên tục bằng thẻ <audio> (cách cũ cho iOS cũ hơn);
+ *  - phát một tệp im lặng lặp lại khi camera đang chạy (cách cũ cho iOS cũ hơn; xem syncKeepAudio);
  *  - "mồi" hai thẻ <audio> ting/tong để sau đó phát được ngoài thao tác chạm.
  */
 function unlockAudio() {
@@ -1091,7 +1191,7 @@ function unlockAudio() {
   } catch (_) {}
   if (!audioPrimed) {
     audioPrimed = true;
-    sfx.keep.play().catch(() => { audioPrimed = false; });
+    sfx.keep.play().then(syncKeepAudio).catch(() => { audioPrimed = false; });
     for (const k of ['ting', 'tong']) {
       const a = sfx[k];
       a.muted = true;
@@ -1100,7 +1200,23 @@ function unlockAudio() {
     try {
       if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); }
     } catch (_) {}
+  } else {
+    syncKeepAudio();
   }
+}
+/** Chỉ giữ loa hoạt động khi camera chạy; camera tắt thì cho loa nghỉ (chờ 3 giây để tiếng thử kịp phát xong). */
+let audioIdle = null;
+function syncKeepAudio() {
+  clearTimeout(audioIdle);
+  if (streaming) {
+    try { if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => {}); } catch (_) {}
+    if (audioPrimed && sfx.keep.paused) sfx.keep.play().catch(() => {});
+    return;
+  }
+  sfx.keep.pause();
+  audioIdle = setTimeout(() => {
+    try { if (!streaming && audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(() => {}); } catch (_) {}
+  }, 3000);
 }
 for (const ev of ['touchend', 'click', 'keydown']) document.addEventListener(ev, unlockAudio, { passive: true });
 
@@ -1154,7 +1270,8 @@ function updateView(r, vw, vh) {
     return;
   }
   // Mất dấu lâu: dò ngầm trên toàn khung, KHÔNG đổi hình đang hiển thị.
-  if (++view.lost > 60 && view.lost % 12 === 0) backgroundSearch(vw, vh);
+  const every = power.mode === 'eco' ? 3 : 12;   // nhịp chậm → dò sau ít khung hơn để vẫn thấy kim mới trong ~0,6 giây
+  if (++view.lost > 60 && view.lost % every === 0) backgroundSearch(vw, vh);
 }
 
 function backgroundSearch(vw, vh) {
